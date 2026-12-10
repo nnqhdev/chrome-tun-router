@@ -229,9 +229,17 @@ pub struct RouteGuard {
     active: bool,
 }
 
+fn hidden_cmd(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 pub fn install_ipv6_block_routes(adapter_name: &str) {
     for prefix6 in ["::/1", "8000::/1"] {
-        let _ = Command::new("netsh")
+        let _ = hidden_cmd("netsh")
             .args([
                 "interface",
                 "ipv6",
@@ -247,7 +255,7 @@ pub fn install_ipv6_block_routes(adapter_name: &str) {
 
 pub fn remove_ipv6_block_routes(adapter_name: &str) {
     for prefix6 in ["::/1", "8000::/1"] {
-        let _ = Command::new("netsh")
+        let _ = hidden_cmd("netsh")
             .args([
                 "interface",
                 "ipv6",
@@ -267,10 +275,10 @@ impl Drop for RouteGuard {
         }
         self.active = false;
         info!("cleaning up Windows split-default routes");
-        let _ = Command::new("route")
+        let _ = hidden_cmd("route")
             .args(["delete", "0.0.0.0", "mask", "128.0.0.0", &self.tun_ip])
             .status();
-        let _ = Command::new("route")
+        let _ = hidden_cmd("route")
             .args(["delete", "128.0.0.0", "mask", "128.0.0.0", &self.tun_ip])
             .status();
         remove_ipv6_block_routes(&self.adapter_name);
@@ -313,7 +321,7 @@ pub fn open_tun(
     });
 
     let ip_s = tun_ip.to_string();
-    let netsh_out = Command::new("netsh")
+    let netsh_out = hidden_cmd("netsh")
         .args([
             "interface",
             "ipv4",
@@ -339,7 +347,7 @@ pub fn open_tun(
         active: true,
     };
     for prefix in ["0.0.0.0", "128.0.0.0"] {
-        let out = Command::new("route")
+        let out = hidden_cmd("route")
             .args(["add", prefix, "mask", "128.0.0.0", &ip_s, "metric", "5"])
             .output()
             .with_context(|| format!("failed to add route {prefix}/1"))?;
@@ -352,7 +360,7 @@ pub fn open_tun(
     }
 
     // Capture IPv6 traffic on Wintun as well so dual-stack browsers fall back cleanly to IPv4.
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args([
             "interface",
             "ipv6",

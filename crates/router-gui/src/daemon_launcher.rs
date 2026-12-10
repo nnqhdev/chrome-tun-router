@@ -75,6 +75,9 @@ pub fn start_daemon_elevated() -> Result<String> {
 
 #[cfg(target_os = "windows")]
 pub fn start_daemon_elevated() -> Result<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let bin = find_daemon_binary()?;
     let escaped = bin.to_string_lossy().replace('\'', "''");
     let ps_cmd = format!(
@@ -83,6 +86,7 @@ pub fn start_daemon_elevated() -> Result<String> {
     );
     let out = Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .context("failed to invoke Windows UAC prompt via PowerShell")?;
 

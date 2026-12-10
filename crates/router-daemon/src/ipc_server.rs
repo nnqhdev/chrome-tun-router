@@ -77,18 +77,83 @@ pub async fn serve_ipc(endpoint: &str, client_uid: Option<u32>, service: Arc<Dae
 }
 
 #[cfg(windows)]
+struct PipeSecurity {
+    sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    sa: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PipeSecurity {}
+
+#[cfg(windows)]
+impl PipeSecurity {
+    fn for_local_users() -> Result<Self> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+        // Administrators full, SYSTEM full, Authenticated Users read/write.
+        let sddl: Vec<u16> = "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;AU)\0"
+            .encode_utf16()
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd as *mut c_void,
+            bInheritHandle: 0,
+        };
+        Ok(Self { sd, sa })
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
+        &mut self.sa as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES
+            as *mut std::ffi::c_void
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.sd as _);
+            }
+            self.sd = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
 pub async fn serve_ipc(endpoint: &str, _client_uid: Option<u32>, service: Arc<DaemonService>) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(endpoint)?;
+    let mut sec = PipeSecurity::for_local_users()?;
+    let create_pipe = |first: bool, sec_ptr: *mut std::ffi::c_void| -> std::io::Result<_> {
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first).reject_remote_clients(true);
+        unsafe { opts.create_with_security_attributes_raw(endpoint, sec_ptr) }
+    };
+
+    let mut server = create_pipe(true, sec.as_mut_ptr())?;
 
     debug!("IPC Named Pipe listening at {endpoint}");
     loop {
         server.connect().await?;
         let connected = server;
-        server = ServerOptions::new().create(endpoint)?;
+        server = create_pipe(false, sec.as_mut_ptr())?;
         let svc = Arc::clone(&service);
         tokio::spawn(async move {
             handle_stream(connected, svc).await;

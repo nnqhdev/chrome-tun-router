@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS Universal (.dmg)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Universal .app & .dmg
+        shell: bash
+        run: |
+          RAW_TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          if [[ -z "$RAW_TAG" ]]; then RAW_TAG="v0.1.0"; fi
+          export VERSION="${RAW_TAG#v}"
+          ./packaging/macos/build-dmg.sh --universal
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal-dmg
+          path: dist/Chrome-TUN-Router-macOS-Universal.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64 (Setup.exe & Portable.zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --release --workspace
+
+      - name: Download & verify official wintun.dll (0.14.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          $extractDir = "$env:RUNNER_TEMP\wintun-extract"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          $expectedHash = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
+          if ($actualHash -ne $expectedHash) {
+            throw "Wintun SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+      - name: Stage portable bundle & build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawTag = "${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($rawTag)) { $rawTag = "v0.1.0" }
+          $env:APP_VERSION = $rawTag.TrimStart('v')
+
+          $stageDir = "dist\windows-stage"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "target\release\router-gui.exe" "$stageDir\Chrome TUN Router.exe"
+          Copy-Item "target\release\router-daemon.exe" "$stageDir\router-daemon.exe"
+          Copy-Item "$env:RUNNER_TEMP\wintun-extract\wintun\bin\amd64\wintun.dll" "$stageDir\wintun.dll"
+          Copy-Item "$env:RUNNER_TEMP\wintun-extract\wintun\LICENSE.txt" "$stageDir\WINTUN-LICENSE.txt"
+
+          $portableZip = "dist\Chrome-TUN-Router-Windows-x64-Portable.zip"
+          Remove-Item -Force -ErrorAction SilentlyContinue $portableZip
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $portableZip -CompressionLevel Optimal
+
+          $isccDefault = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $isccDefault) {
+            & $isccDefault "packaging\windows\installer.iss"
+          } else {
+            & iscc "packaging\windows\installer.iss"
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload Windows installer & portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-packages
+          path: |
+            dist/Chrome-TUN-Router-Windows-x64-Setup.exe
+            dist/Chrome-TUN-Router-Windows-x64-Portable.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-macos, build-windows]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum Chrome-TUN-Router-* > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          if [[ -z "$TAG" ]]; then TAG="v0.1.0"; fi
+
+          cat > /tmp/release-notes.md <<'EOF'
+          ## Chrome TUN Router — Ready-to-Use Releases
+
+          No Rust toolchain or command-line setup required.
+
+          ### macOS (Apple Silicon & Intel — Universal `.dmg`)
+          1. Download **`Chrome-TUN-Router-macOS-Universal.dmg`**.
+          2. Open the `.dmg` and drag **Chrome TUN Router.app** into **Applications**.
+          3. **First launch (unsigned open-source build):** If macOS Gatekeeper warns that the developer cannot be verified, **Right-click** `Chrome TUN Router.app` → **Open** → **Open** (or go to *System Settings → Privacy & Security → Open Anyway*).
+          4. Click **Start Daemon** inside the app and enter your Mac password once to enable OS-level `utun` routing.
+
+          ### Windows x64 (`Setup.exe` or `Portable.zip`)
+          Both bundles include `router-daemon.exe` and the official Microsoft-signed `wintun.dll` (`0.14.1`).
+          1. Download **`Chrome-TUN-Router-Windows-x64-Setup.exe`** (installer with Start Menu & Desktop shortcut) or **`Chrome-TUN-Router-Windows-x64-Portable.zip`** (extract and run `Chrome TUN Router.exe`).
+          2. **First launch (unsigned open-source build):** If Windows SmartScreen appears, click **More info** → **Run anyway**.
+          3. Click **Start Daemon** inside the app and accept the UAC Administrator prompt to enable Wintun routing.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Chrome TUN Router $TAG" \
+              --notes-file /tmp/release-notes.md
+          fi

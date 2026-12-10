@@ -6,6 +6,16 @@ It launches the **real Google Chrome binary** with isolated `--user-data-dir` fo
 
 ---
 
+## Download Ready-to-Use Apps
+
+Pre-built installers for end users (no Rust or CLI required) are available on [**GitHub Releases**](https://github.com/nnqhdev/chrome-tun-router/releases/latest):
+
+- **macOS (Apple Silicon + Intel):** `Chrome-TUN-Router-macOS-Universal.dmg` — open DMG, drag **Chrome TUN Router.app** into **Applications**, open it (Right-click → Open on first launch if Gatekeeper prompts), then click **Start Daemon**.
+- **Windows x64 (Installer):** `Chrome-TUN-Router-Windows-x64-Setup.exe` — double-click to install (bundles `router-daemon.exe` and official Microsoft-signed `wintun.dll`).
+- **Windows x64 (Portable):** `Chrome-TUN-Router-Windows-x64-Portable.zip` — extract anywhere and run `Chrome TUN Router.exe`.
+
+---
+
 ## Architecture
 
 ```text
