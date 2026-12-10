@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="techRing" x1="160" y1="860" x2="780" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="55%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+
+    <linearGradient id="techArrow" x1="420" y1="600" x2="840" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Open geometric tunnel arc (222° arc with wide 138° exit at top-right) -->
+  <path d="M 755.2 678.1 A 310 310 0 1 1 345.9 268.8"
+        fill="none"
+        stroke="url(#techRing)"
+        stroke-width="108"
+        stroke-linecap="round"/>
+
+  <!-- Bold geometric routing arrow emerging cleanly through the open top-right gap -->
+  <path d="M 432 592 L 806 218 M 574 212 L 812 212 L 812 450"
+        fill="none"
+        stroke="url(#techArrow)"
+        stroke-width="108"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+</svg>

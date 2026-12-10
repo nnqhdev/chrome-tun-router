@@ -1,0 +1,17 @@
+[package]
+name = "router-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shared.workspace = true
+tokio.workspace = true
+serde.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+socket2.workspace = true
+smoltcp.workspace = true
+base64.workspace = true
