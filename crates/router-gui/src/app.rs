@@ -57,6 +57,7 @@ pub struct RouterApp {
     pub bottom_tab: BottomTab,
     pub gui_logs: VecDeque<LogEntry>,
     pub logo_texture: Option<egui::TextureHandle>,
+    pub avatar_texture: Option<egui::TextureHandle>,
     pub status_banner: Option<(bool, String)>,
     pub banner_since: Instant,
     pub pending_delete: Option<Uuid>,
@@ -94,6 +95,14 @@ fn load_header_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("app_logo", color_image, egui::TextureOptions::LINEAR))
 }
 
+fn load_profile_avatar(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../../../assets/profile-avatar.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("profile_avatar", color_image, egui::TextureOptions::LINEAR))
+}
+
 impl RouterApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
@@ -116,6 +125,7 @@ impl RouterApp {
             .unwrap_or(true);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let logo_texture = load_header_logo(&cc.egui_ctx);
+        let avatar_texture = load_profile_avatar(&cc.egui_ctx);
 
         let mut app = Self {
             rt,
@@ -134,6 +144,7 @@ impl RouterApp {
             bottom_tab: BottomTab::Logs,
             gui_logs: VecDeque::with_capacity(100),
             logo_texture,
+            avatar_texture,
             status_banner: None,
             banner_since: Instant::now(),
             pending_delete: None,

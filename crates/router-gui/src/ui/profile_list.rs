@@ -107,6 +107,7 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
         Color32::WHITE
     };
     let card_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    let avatar_tex = app.avatar_texture.clone();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for id in profile_ids {
@@ -127,26 +128,6 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
                 continue;
             };
 
-            let failed_last = test_res.as_ref().is_some_and(|r| !r.ok);
-            let (avatar_bg, avatar_fg) = if is_running {
-                if dark_mode {
-                    (Color32::from_rgb(26, 72, 46), Color32::from_rgb(130, 235, 170))
-                } else {
-                    (Color32::from_rgb(220, 245, 230), Color32::from_rgb(20, 125, 65))
-                }
-            } else if failed_last {
-                if dark_mode {
-                    (Color32::from_rgb(76, 30, 30), Color32::from_rgb(255, 170, 165))
-                } else {
-                    (Color32::from_rgb(252, 228, 226), Color32::from_rgb(175, 40, 35))
-                }
-            } else if dark_mode {
-                (Color32::from_rgb(44, 54, 68), Color32::from_rgb(175, 205, 240))
-            } else {
-                (Color32::from_rgb(228, 236, 248), Color32::from_rgb(45, 85, 145))
-            };
-            let initials = profile_initials(&profile.name);
-
             egui::Frame::NONE
                 .fill(card_fill)
                 .stroke(card_stroke)
@@ -154,26 +135,16 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        // Left: 36x36 monogram avatar
-                        egui::Frame::NONE
-                            .fill(avatar_bg)
-                            .corner_radius(9.0)
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(36.0, 36.0),
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(initials)
-                                                .strong()
-                                                .size(13.5)
-                                                .color(avatar_fg),
-                                        );
-                                    },
-                                );
-                            });
+                        // Left: 36x36 profile avatar image
+                        if let Some(tex) = &avatar_tex {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                                    .corner_radius(9.0),
+                            );
+                        } else {
+                            ui.allocate_space(egui::vec2(36.0, 36.0));
+                        }
                         ui.add_space(8.0);
 
                         let buttons_w = if is_confirming_delete { 170.0 } else { 200.0 };
@@ -415,28 +386,6 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
     if let Some(id) = action_confirm_delete {
         app.delete_profile(id);
     }
-}
-
-fn profile_initials(name: &str) -> String {
-    let tokens: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let raw = match tokens.len() {
-        0 => "P".to_string(),
-        1 => tokens[0].chars().take(2).collect(),
-        _ => {
-            let mut s = String::new();
-            if let Some(first) = tokens.first().and_then(|t| t.chars().next()) {
-                s.push(first);
-            }
-            if let Some(last) = tokens.last().and_then(|t| t.chars().next()) {
-                s.push(last);
-            }
-            s
-        }
-    };
-    raw.to_uppercase()
 }
 
 fn format_bytes(bytes: u64) -> String {
