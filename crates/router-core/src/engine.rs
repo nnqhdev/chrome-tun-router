@@ -16,11 +16,12 @@ use shared::Ipv6Mode;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
-use tracing::debug;
+use tracing::{debug, info};
 use uuid::Uuid;
 
 pub trait TunIo: Send {
@@ -96,6 +97,24 @@ impl Drop for DirectUdpV6Entry {
 
 const MAX_QUEUED_UDP_PER_FLOW: usize = 8;
 
+async fn probe_ipv6_uplink(binder: &dyn SocketBinder) -> bool {
+    const TARGETS: [Ipv6Addr; 2] = [
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111), // Cloudflare
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), // Google
+    ];
+    for ip in TARGETS {
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::proxy::dial_tcp(&RouteDecision::Direct, IpAddr::V6(ip), 443, binder),
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_decision_with_refresh(
     is_udp: bool,
     src_ip: IpAddr,
@@ -149,6 +168,30 @@ impl RouterEngine {
         let mut udp_nat: HashMap<(Ipv4Addr, u16), UdpSenderEntry> = HashMap::new();
         let mut udp_nat_v6: HashMap<(Ipv6Addr, u16), DirectUdpV6Entry> = HashMap::new();
         let mut last_pid_refresh = Instant::now() - Duration::from_secs(1);
+        let ipv6_uplink_ok = Arc::new(AtomicBool::new(false));
+        let probe_task = {
+            let flag = Arc::clone(&ipv6_uplink_ok);
+            let b = Arc::clone(&binder);
+            tokio::spawn(async move {
+                let mut last: Option<bool> = None;
+                loop {
+                    let ok = probe_ipv6_uplink(b.as_ref()).await;
+                    flag.store(ok, Ordering::Relaxed);
+                    if last != Some(ok) {
+                        info!(
+                            "IPv6 uplink {}",
+                            if ok {
+                                "reachable: direct IPv6 enabled"
+                            } else {
+                                "unreachable: rejecting direct IPv6 so apps fall back to IPv4"
+                            }
+                        );
+                        last = Some(ok);
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            })
+        };
 
         let mut poll_interval = tokio::time::interval(Duration::from_millis(5));
         let mut gc_interval = tokio::time::interval(Duration::from_secs(15));
@@ -212,6 +255,14 @@ impl RouterEngine {
                                         }
                                     };
                                     if let Some(d) = session_decision {
+                                        if matches!(d, RouteDecision::Direct)
+                                            && !ipv6_uplink_ok.load(Ordering::Relaxed)
+                                        {
+                                            if let Some(resp) = build_icmpv6_prohibited(&pkt) {
+                                                let _ = tun.send_packet(&resp).await;
+                                            }
+                                            continue;
+                                        }
                                         bridge.register_syn_session(
                                             tuple,
                                             d,
@@ -305,6 +356,13 @@ impl RouterEngine {
                                         continue;
                                     }
                                     _ => {}
+                                }
+
+                                if !ipv6_uplink_ok.load(Ordering::Relaxed) {
+                                    if let Some(resp) = build_icmpv6_prohibited(&pkt) {
+                                        let _ = tun.send_packet(&resp).await;
+                                    }
+                                    continue;
                                 }
 
                                 let nat_key = (src_ip, src_port);
@@ -663,6 +721,7 @@ impl RouterEngine {
                 }
             }
         }
+        probe_task.abort();
         udp_nat.clear();
         udp_nat_v6.clear();
         Ok(())
