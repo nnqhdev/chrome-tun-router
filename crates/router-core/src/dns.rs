@@ -89,22 +89,29 @@ pub async fn resolve_dns_over_tcp_proxy(
         dst_ip
     };
 
-    let mut stream = dial_tcp(decision, IpAddr::V4(target_dns), 53, binder)
-        .await
-        .with_context(|| format!("DNS-over-TCP dial to {target_dns}:53 failed"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut stream = dial_tcp(decision, IpAddr::V4(target_dns), 53, binder)
+            .await
+            .with_context(|| format!("DNS-over-TCP dial to {target_dns}:53 failed"))?;
 
-    let len_prefix = (query.len() as u16).to_be_bytes();
-    let mut framed = Vec::with_capacity(2 + query.len());
-    framed.extend_from_slice(&len_prefix);
-    framed.extend_from_slice(query);
-    stream.write_all(&framed).await?;
+        let len_prefix = (query.len() as u16).to_be_bytes();
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&len_prefix);
+        framed.extend_from_slice(query);
+        stream.write_all(&framed).await?;
 
-    let mut resp_len_buf = [0u8; 2];
-    stream.read_exact(&mut resp_len_buf).await?;
-    let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
-    let mut resp = vec![0u8; resp_len];
-    stream.read_exact(&mut resp).await?;
-    Ok(resp)
+        let mut resp_len_buf = [0u8; 2];
+        stream.read_exact(&mut resp_len_buf).await?;
+        let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+        if resp_len == 0 || resp_len > 1432 {
+            bail!("invalid DNS-over-TCP response length: {resp_len}");
+        }
+        let mut resp = vec![0u8; resp_len];
+        stream.read_exact(&mut resp).await?;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DNS-over-TCP query to {target_dns}:53 timed out after 5s"))?
 }
 
 #[cfg(test)]

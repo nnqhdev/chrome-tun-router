@@ -6,6 +6,8 @@ use std::net::Ipv4Addr;
 pub struct PhysicalNetworkInfo {
     pub iface_name: String,
     pub iface_index: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub iface_index6: Option<u32>,
     pub gateway_ip: Option<Ipv4Addr>,
     #[cfg_attr(windows, allow(dead_code))]
     pub gateway_ip6: Option<String>,
@@ -46,7 +48,17 @@ pub fn make_pid_lookup() -> Box<dyn PidLookup> {
 }
 
 pub fn make_socket_binder(net_info: &PhysicalNetworkInfo) -> Box<dyn SocketBinder> {
-    Box::new(PhysicalSocketBinder::new(net_info.iface_index))
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(PhysicalSocketBinder::new(
+            net_info.iface_index,
+            net_info.iface_index6.unwrap_or(net_info.iface_index),
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(PhysicalSocketBinder::new(net_info.iface_index))
+    }
 }
 
 #[allow(dead_code)]

@@ -121,6 +121,7 @@ pub fn detect_physical_network() -> Result<PhysicalNetworkInfo> {
     }
 
     let mut gateway_ip6: Option<String> = None;
+    let mut iface6: Option<String> = None;
     if let Ok(out6) = Command::new("route")
         .args(["-n", "get", "-inet6", "default"])
         .output()
@@ -128,19 +129,29 @@ pub fn detect_physical_network() -> Result<PhysicalNetworkInfo> {
         if out6.status.success() {
             let s6 = String::from_utf8_lossy(&out6.stdout);
             for line in s6.lines() {
-                if let Some(rest) = line.trim().strip_prefix("gateway:") {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("gateway:") {
                     let gw = rest.trim();
                     if !gw.is_empty() {
                         gateway_ip6 = Some(gw.to_string());
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("interface:") {
+                    let iface = rest.trim();
+                    if !iface.is_empty() {
+                        iface6 = Some(iface.to_string());
                     }
                 }
             }
         }
     }
+    if iface6.as_deref() != Some(iface_name.as_str()) {
+        gateway_ip6 = None;
+    }
 
     Ok(PhysicalNetworkInfo {
         iface_name,
         iface_index,
+        iface_index6: Some(iface_index),
         gateway_ip,
         gateway_ip6,
     })
@@ -228,10 +239,10 @@ pub fn install_ipv6_block_routes(tun_name: &str) {
 pub fn remove_ipv6_block_routes(_tun_name: &str) {
     let _ = Command::new("route")
         .args(["-n", "delete", "-inet6", "::/1"])
-        .status();
+        .output();
     let _ = Command::new("route")
         .args(["-n", "delete", "-inet6", "8000::/1"])
-        .status();
+        .output();
 }
 
 impl Drop for RouteGuard {
@@ -243,10 +254,10 @@ impl Drop for RouteGuard {
         info!("cleaning up split-default routes on {}", self.tun_name);
         let _ = Command::new("route")
             .args(["-n", "delete", "-net", "0.0.0.0/1"])
-            .status();
+            .output();
         let _ = Command::new("route")
             .args(["-n", "delete", "-net", "128.0.0.0/1"])
-            .status();
+            .output();
         remove_ipv6_block_routes(&self.tun_name);
         if self.scoped_default_added {
             let _ = Command::new("route")
@@ -258,7 +269,7 @@ impl Drop for RouteGuard {
                     "-ifscope",
                     &self.physical_iface,
                 ])
-                .status();
+                .output();
         }
         if self.scoped_default6_added {
             let _ = Command::new("route")
@@ -270,7 +281,7 @@ impl Drop for RouteGuard {
                     "-ifscope",
                     &self.physical_iface,
                 ])
-                .status();
+                .output();
         }
     }
 }
@@ -440,13 +451,23 @@ pub fn open_tun(
                 &net_info.iface_name,
             ])
             .output();
-        if let Ok(out) = sc6 {
-            if out.status.success() {
+        match sc6 {
+            Ok(out) if out.status.success() => {
                 scoped6_added = true;
                 info!(
                     "installed scoped IPv6 default route via {} on {}",
                     gw6, net_info.iface_name
                 );
+            }
+            Ok(out) => {
+                warn!(
+                    "route add -inet6 -ifscope {} stderr: {}",
+                    net_info.iface_name,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(e) => {
+                warn!("failed to add scoped IPv6 default route on {}: {e}", net_info.iface_name);
             }
         }
     }
@@ -464,9 +485,9 @@ pub fn open_tun(
             .output()
             .with_context(|| format!("failed to add route {net} -> {ifname}"))?;
         if !out.status.success() {
-            warn!(
-                "route add {net} stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
+            bail!(
+                "failed to install split-default route {net} -> {ifname}: {} (disconnect any other VPN/TUN and retry)",
+                String::from_utf8_lossy(&out.stderr).trim()
             );
         }
     }

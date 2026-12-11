@@ -18,7 +18,7 @@ impl Socks5Client {
         proxy: &ProxyConfig,
         binder: &dyn SocketBinder,
     ) -> Result<(TcpStream, SocketAddr)> {
-        let proxy_addr = resolve_host_ipv4_or_any(&proxy.host, proxy.port)?;
+        let proxy_addr = resolve_host_ipv4_or_any(&proxy.host, proxy.port).await?;
         let mut stream = connect_tcp_bound(proxy_addr, binder)
             .await
             .with_context(|| format!("connect SOCKS5 proxy {}", proxy.display_masked()))?;

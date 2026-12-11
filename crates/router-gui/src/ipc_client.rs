@@ -45,9 +45,19 @@ pub async fn send_ipc_request(endpoint: &str, req: IpcRequest) -> Result<IpcResp
     use tokio::net::windows::named_pipe::ClientOptions;
     let ep = endpoint.to_string();
     timeout(IPC_TIMEOUT, async move {
-        let client = ClientOptions::new()
-            .open(&ep)
-            .with_context(|| format!("cannot open daemon pipe {ep}"))?;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let client = loop {
+            match ClientOptions::new().open(&ep) {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("cannot open daemon pipe {ep}"));
+                }
+            }
+        };
         roundtrip_stream(client, &req).await
     })
     .await

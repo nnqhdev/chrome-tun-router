@@ -14,7 +14,7 @@ impl HttpConnectClient {
         target_port: u16,
         binder: &dyn SocketBinder,
     ) -> Result<TcpStream> {
-        let proxy_addr = resolve_host_ipv4_or_any(&proxy.host, proxy.port)?;
+        let proxy_addr = resolve_host_ipv4_or_any(&proxy.host, proxy.port).await?;
         let mut stream = connect_tcp_bound(proxy_addr, binder)
             .await
             .with_context(|| format!("connect HTTP proxy {}", proxy.display_masked()))?;

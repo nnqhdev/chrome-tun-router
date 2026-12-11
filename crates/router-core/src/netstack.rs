@@ -88,6 +88,19 @@ impl Device for VirtualTunDevice {
     }
 }
 
+struct TcpCountGuard {
+    policy: PolicyTable,
+    profile_id: Option<uuid::Uuid>,
+}
+
+impl Drop for TcpCountGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.profile_id {
+            self.policy.dec_tcp(pid);
+        }
+    }
+}
+
 struct ActiveTcpSession {
     handle: SocketHandle,
     decision: RouteDecision,
@@ -190,15 +203,20 @@ impl SmoltcpBridge {
 
         let decision_clone = decision.clone();
         let policy_clone = policy.clone();
-        if let RouteDecision::Proxy { profile_id, .. } = &decision {
-            policy.inc_tcp(*profile_id);
-        }
+        let profile_id_opt = match &decision {
+            RouteDecision::Proxy { profile_id, .. } => {
+                policy.inc_tcp(*profile_id);
+                Some(*profile_id)
+            }
+            RouteDecision::Direct => None,
+        };
+        let tcp_guard = TcpCountGuard {
+            policy: policy_clone.clone(),
+            profile_id: profile_id_opt,
+        };
 
         let relay_task = tokio::spawn(async move {
-            let profile_id_opt = match &decision_clone {
-                RouteDecision::Proxy { profile_id, .. } => Some(*profile_id),
-                RouteDecision::Direct => None,
-            };
+            let _tcp_guard = tcp_guard;
             let stream = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 dial_tcp(&decision_clone, dst_ip, dst_port, binder.as_ref()),
@@ -208,23 +226,17 @@ impl SmoltcpBridge {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     warn!("upstream TCP dial {dst_ip}:{dst_port} failed: {e:#}");
-                    if let Some(pid) = profile_id_opt {
-                        policy_clone.dec_tcp(pid);
-                    }
                     return;
                 }
                 Err(_) => {
                     warn!("upstream TCP dial {dst_ip}:{dst_port} timed out after 10s");
-                    if let Some(pid) = profile_id_opt {
-                        policy_clone.dec_tcp(pid);
-                    }
                     return;
                 }
             };
 
             let (mut up_rd, mut up_wr) = stream.into_split();
             let policy_tx = policy_clone.clone();
-            let writer_task = tokio::spawn(async move {
+            let write_fut = async move {
                 while let Some(chunk) = to_up_rx.recv().await {
                     let len = chunk.len() as u64;
                     if up_wr.write_all(&chunk).await.is_err() {
@@ -235,10 +247,10 @@ impl SmoltcpBridge {
                     }
                 }
                 let _ = up_wr.shutdown().await;
-            });
+            };
 
             let policy_rx = policy_clone.clone();
-            let reader_task = tokio::spawn(async move {
+            let read_fut = async move {
                 let mut buf = vec![0u8; 16384];
                 loop {
                     match up_rd.read(&mut buf).await {
@@ -254,12 +266,9 @@ impl SmoltcpBridge {
                         Err(_) => break,
                     }
                 }
-            });
+            };
 
-            let _ = tokio::join!(writer_task, reader_task);
-            if let Some(pid) = profile_id_opt {
-                policy_clone.dec_tcp(pid);
-            }
+            let _ = tokio::join!(write_fut, read_fut);
         });
 
         self.handle_to_tuple.insert(handle, tuple);
@@ -364,13 +373,17 @@ impl SmoltcpBridge {
                 && matches!(sock.state(), TcpState::Established | TcpState::CloseWait)
             {
                 sock.close();
+            } else if sess.upstream_eof && sock.state() == TcpState::SynReceived {
+                sock.abort();
             }
 
             let stale_half_open = matches!(
                 sock.state(),
                 TcpState::SynReceived | TcpState::TimeWait | TcpState::Closing | TcpState::LastAck
             ) && sess.last_activity.elapsed() > TCP_IDLE_TIMEOUT;
-            if stale_half_open {
+            let stale_listen = sock.state() == TcpState::Listen
+                && sess.last_activity.elapsed() > std::time::Duration::from_secs(5);
+            if stale_half_open || stale_listen {
                 sock.abort();
                 dead_tuples.push(tuple);
             } else if sock.state() == TcpState::Closed && !sock.is_listening() {
@@ -835,5 +848,53 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(received_echo, "did not receive echoed IPv6 payload");
+    }
+
+    #[tokio::test]
+    async fn dropping_bridge_decrements_active_tcp_counter() {
+        use shared::{Ipv6Mode, ProxyConfig, ProxyKind};
+
+        let policy = PolicyTable::new();
+        let profile_id = uuid::Uuid::new_v4();
+        policy.register_profile(
+            profile_id,
+            "GuardTest".to_string(),
+            1234,
+            ProxyConfig {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".to_string(),
+                port: 1, // unreachable port
+                username: None,
+                password: None,
+                udp_enabled: false,
+                block_ipv6_dns: true,
+                ipv6_mode: Ipv6Mode::Block,
+            },
+        );
+
+        let tun_ip = Ipv4Addr::new(10, 88, 0, 2);
+        let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let tuple = (IpAddr::V4(tun_ip), 53000, IpAddr::V4(dst_ip), 443);
+        let decision = RouteDecision::Proxy {
+            profile_id,
+            proxy: ProxyConfig {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                block_ipv6_dns: true,
+                ipv6_mode: Ipv6Mode::Block,
+            },
+        };
+
+        let mut bridge = SmoltcpBridge::new(tun_ip);
+        bridge.register_syn_session(tuple, decision, Arc::new(NoopBinder), policy.clone());
+        assert_eq!(policy.snapshot_stats()[0].active_tcp, 1);
+
+        drop(bridge);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(policy.snapshot_stats()[0].active_tcp, 0);
     }
 }

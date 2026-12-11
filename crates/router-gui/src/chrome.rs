@@ -6,12 +6,18 @@ use std::process::{Child, Command};
 pub fn detect_chrome_binary() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        let mut candidates = vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
         ];
-        for c in candidates {
-            let p = PathBuf::from(c);
+        if let Ok(home) = std::env::var("HOME") {
+            let user_apps = PathBuf::from(home).join("Applications");
+            candidates.push(user_apps.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            candidates.push(
+                user_apps.join("Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+            );
+        }
+        for p in candidates {
             if p.exists() {
                 return Some(p);
             }

@@ -9,6 +9,8 @@ use clap::Parser;
 use service::DaemonService;
 use shared::default_ipc_endpoint;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tracing::info;
 
@@ -64,25 +66,91 @@ fn raise_nofile_limit() {
     }
 }
 
+#[cfg(unix)]
+async fn shutdown_existing_daemon(endpoint: &str) {
+    use tokio::net::UnixStream;
+    let path = std::path::Path::new(endpoint);
+    if !path.exists() {
+        return;
+    }
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(400), UnixStream::connect(path)).await
+    else {
+        return;
+    };
+    let _ = stream.write_all(b"{\"type\":\"shutdown\"}\n").await;
+    let _ = stream.flush().await;
+    drop(stream);
+
+    // Wait up to 800ms for the old daemon to stop TUN, remove routes, and unlink socket.
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !path.exists() {
+            break;
+        }
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(80), UnixStream::connect(path)).await,
+            Ok(Err(_))
+        ) {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown_existing_daemon(endpoint: &str) {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let Ok(mut client) = ClientOptions::new().open(endpoint) else {
+        return;
+    };
+    let _ = client.write_all(b"{\"type\":\"shutdown\"}\n").await;
+    let _ = client.flush().await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    #[cfg(windows)]
+    {
+        let log_path = std::env::temp_dir().join("chrome-tun-router-daemon.log");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+            return;
+        }
+    }
+
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
 
     #[cfg(unix)]
     raise_nofile_limit();
 
     let cli = Cli::parse();
+    shutdown_existing_daemon(&cli.ipc_endpoint).await;
+
     let shutdown_notify = Arc::new(Notify::new());
     let svc = Arc::new(DaemonService::with_shutdown(Arc::clone(&shutdown_notify)));
 
     if cli.auto_start_tun {
         if let Err(e) = svc.start_tun(None).await {
             tracing::error!("auto-start TUN failed: {e}");
+            svc.push_log("ERROR", format!("Auto-start TUN failed: {e}"));
         }
     }
 
@@ -106,6 +174,30 @@ async fn main() -> Result<()> {
         std::process::id()
     );
 
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+                info!("received ctrl-c, stopping TUN and cleaning up routes...");
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, stopping TUN and cleaning up routes...");
+            }
+            _ = sighup.recv() => {
+                info!("received SIGHUP, stopping TUN and cleaning up routes...");
+            }
+            _ = shutdown_notify.notified() => {
+                info!("received IPC shutdown, stopping TUN and cleaning up routes...");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     tokio::select! {
         res = tokio::signal::ctrl_c() => {
             res?;

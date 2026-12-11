@@ -12,9 +12,12 @@ use std::os::windows::io::AsRawSocket;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{info, warn};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR};
+use tracing::info;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetBestInterfaceEx, GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID,
     MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
@@ -23,13 +26,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{
     setsockopt, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN,
-    SOCKET,
+    SOCKADDR_IN6, SOCKET,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 type WintunAdapterHandle = *mut c_void;
@@ -147,9 +150,31 @@ pub fn detect_physical_network() -> Result<PhysicalNetworkInfo> {
     if rc != NO_ERROR || best_if == 0 {
         bail!("GetBestInterfaceEx failed with code {rc}");
     }
+
+    // Also probe the best IPv6 physical interface so IPv6 direct/proxy sockets never bind to the wrong NIC.
+    let mut dest6: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+    dest6.sin6_family = AF_INET6;
+    dest6.sin6_addr.u.Byte = [
+        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+        0x11,
+    ];
+    let mut best_if6: u32 = 0;
+    let rc6 = unsafe {
+        GetBestInterfaceEx(
+            &dest6 as *const SOCKADDR_IN6 as *const SOCKADDR,
+            &mut best_if6,
+        )
+    };
+    let iface_index6 = if rc6 == NO_ERROR && best_if6 != 0 {
+        Some(best_if6)
+    } else {
+        None
+    };
+
     Ok(PhysicalNetworkInfo {
         iface_name: format!("ifIndex:{best_if}"),
         iface_index: best_if,
+        iface_index6,
         gateway_ip: None,
         gateway_ip6: None,
     })
@@ -160,11 +185,15 @@ const IPV6_UNICAST_IF_VAL: i32 = 31;
 #[derive(Debug, Clone)]
 pub struct WindowsSocketBinder {
     iface_index: u32,
+    iface_index6: u32,
 }
 
 impl WindowsSocketBinder {
-    pub fn new(iface_index: u32) -> Self {
-        Self { iface_index }
+    pub fn new(iface_index: u32, iface_index6: u32) -> Self {
+        Self {
+            iface_index,
+            iface_index6,
+        }
     }
 }
 
@@ -172,7 +201,7 @@ impl SocketBinder for WindowsSocketBinder {
     fn bind_socket(&self, sock: &Socket, is_ipv6: bool) -> io::Result<()> {
         if is_ipv6 {
             // Windows IPV6_UNICAST_IF uses host byte order.
-            let idx_host = self.iface_index;
+            let idx_host = self.iface_index6;
             let rc = unsafe {
                 setsockopt(
                     sock.as_raw_socket() as SOCKET,
@@ -224,7 +253,7 @@ impl Drop for WintunSessionOwner {
 }
 
 pub struct RouteGuard {
-    tun_ip: String,
+    peer_ip: String,
     adapter_name: String,
     active: bool,
 }
@@ -248,6 +277,7 @@ pub fn install_ipv6_block_routes(adapter_name: &str) {
                 prefix6,
                 adapter_name,
                 "metric=5",
+                "store=active",
             ])
             .output();
     }
@@ -263,8 +293,9 @@ pub fn remove_ipv6_block_routes(adapter_name: &str) {
                 "route",
                 prefix6,
                 adapter_name,
+                "store=active",
             ])
-            .status();
+            .output();
     }
 }
 
@@ -275,12 +306,20 @@ impl Drop for RouteGuard {
         }
         self.active = false;
         info!("cleaning up Windows split-default routes");
-        let _ = hidden_cmd("route")
-            .args(["delete", "0.0.0.0", "mask", "128.0.0.0", &self.tun_ip])
-            .status();
-        let _ = hidden_cmd("route")
-            .args(["delete", "128.0.0.0", "mask", "128.0.0.0", &self.tun_ip])
-            .status();
+        for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+            let _ = hidden_cmd("netsh")
+                .args([
+                    "interface",
+                    "ipv4",
+                    "delete",
+                    "route",
+                    &format!("prefix={prefix}"),
+                    &format!("interface={}", self.adapter_name),
+                    &format!("nexthop={}", self.peer_ip),
+                    "store=active",
+                ])
+                .output();
+        }
         remove_ipv6_block_routes(&self.adapter_name);
     }
 }
@@ -288,7 +327,24 @@ impl Drop for RouteGuard {
 pub struct WindowsTunDevice {
     owner: Arc<WintunSessionOwner>,
     rx_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    stop_flag: Arc<AtomicBool>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
 }
+
+impl Drop for WindowsTunDevice {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.rx_rx.close();
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+const WINTUN_ADAPTER_GUID: [u8; 16] = [
+    0x7e, 0x8b, 0x62, 0xd0, 0x5c, 0x14, 0x4f, 0x90, 0x9a, 0x11, 0x3f, 0x5d, 0x14, 0x9e, 0x2a,
+    0x01,
+];
 
 pub fn open_tun(
     tun_ip: Ipv4Addr,
@@ -299,7 +355,13 @@ pub fn open_tun(
     let name_w = to_wide_null(adapter_name);
     let type_w = to_wide_null("Wintun");
 
-    let adapter = unsafe { (api.create_adapter)(name_w.as_ptr(), type_w.as_ptr(), std::ptr::null()) };
+    let adapter = unsafe {
+        (api.create_adapter)(
+            name_w.as_ptr(),
+            type_w.as_ptr(),
+            &WINTUN_ADAPTER_GUID as *const [u8; 16],
+        )
+    };
     if adapter.is_null() {
         bail!(
             "WintunCreateAdapter failed (last error: {}; run as Administrator)",
@@ -321,40 +383,76 @@ pub fn open_tun(
     });
 
     let ip_s = tun_ip.to_string();
-    let netsh_out = hidden_cmd("netsh")
-        .args([
-            "interface",
-            "ipv4",
-            "set",
-            "address",
-            &format!("name={adapter_name}"),
-            "source=static",
-            &format!("address={ip_s}"),
-            "mask=255.255.255.0",
-        ])
-        .output()
-        .context("failed to execute netsh")?;
-    if !netsh_out.status.success() {
-        warn!(
-            "netsh address config stderr: {}",
-            String::from_utf8_lossy(&netsh_out.stderr)
-        );
+    let peer_ip = Ipv4Addr::new(
+        tun_ip.octets()[0],
+        tun_ip.octets()[1],
+        tun_ip.octets()[2],
+        tun_ip.octets()[3].saturating_sub(1).max(1),
+    );
+    let peer_s = peer_ip.to_string();
+
+    // Windows PnP may take a short moment to expose the new Wintun interface to netsh.
+    let mut ip_ok = false;
+    let mut last_ip_err = String::new();
+    for attempt in 0..5 {
+        let netsh_out = hidden_cmd("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                &format!("name={adapter_name}"),
+                "source=static",
+                &format!("address={ip_s}"),
+                "mask=255.255.255.0",
+                "store=active",
+            ])
+            .output()
+            .context("failed to execute netsh")?;
+        if netsh_out.status.success() {
+            ip_ok = true;
+            break;
+        }
+        last_ip_err = format!(
+            "{} {}",
+            String::from_utf8_lossy(&netsh_out.stderr).trim(),
+            String::from_utf8_lossy(&netsh_out.stdout).trim()
+        )
+        .trim()
+        .to_string();
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    if !ip_ok {
+        bail!("failed to configure Wintun IPv4 address ({adapter_name}): {last_ip_err}");
     }
 
     let guard = RouteGuard {
-        tun_ip: ip_s.clone(),
+        peer_ip: peer_s.clone(),
         adapter_name: adapter_name.to_string(),
         active: true,
     };
-    for prefix in ["0.0.0.0", "128.0.0.0"] {
-        let out = hidden_cmd("route")
-            .args(["add", prefix, "mask", "128.0.0.0", &ip_s, "metric", "5"])
+    for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+        let out = hidden_cmd("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                &format!("prefix={prefix}"),
+                &format!("interface={adapter_name}"),
+                &format!("nexthop={peer_s}"),
+                "metric=5",
+                "store=active",
+            ])
             .output()
-            .with_context(|| format!("failed to add route {prefix}/1"))?;
+            .with_context(|| format!("failed to add route {prefix}"))?;
         if !out.status.success() {
-            warn!(
-                "route add {prefix} stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
+            bail!(
+                "failed to add Windows split-default route {prefix}: {} {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                String::from_utf8_lossy(&out.stdout).trim()
             );
         }
     }
@@ -368,15 +466,18 @@ pub fn open_tun(
             "address",
             &format!("interface={adapter_name}"),
             "address=fd00:88::2/64",
+            "store=active",
         ])
         .output();
     install_ipv6_block_routes(adapter_name);
 
     let (rx_tx, rx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let stop_flag = Arc::new(AtomicBool::new(false));
     let owner_reader = Arc::clone(&owner);
-    std::thread::spawn(move || {
+    let stop_reader = Arc::clone(&stop_flag);
+    let reader_thread = std::thread::spawn(move || {
         let wait_event = unsafe { (owner_reader.api.get_read_wait_event)(owner_reader.session) };
-        loop {
+        while !stop_reader.load(Ordering::Acquire) {
             let mut size: u32 = 0;
             let ptr = unsafe { (owner_reader.api.receive_packet)(owner_reader.session, &mut size) };
             if !ptr.is_null() {
@@ -388,8 +489,8 @@ pub fn open_tun(
             } else {
                 let err = unsafe { GetLastError() };
                 if err == 259 {
-                    // ERROR_NO_MORE_ITEMS
-                    unsafe { WaitForSingleObject(wait_event, INFINITE) };
+                    // ERROR_NO_MORE_ITEMS: poll every 100ms so Drop can exit cleanly without deadlock.
+                    unsafe { WaitForSingleObject(wait_event, 100) };
                 } else {
                     break;
                 }
@@ -397,7 +498,16 @@ pub fn open_tun(
         }
     });
 
-    Ok((WindowsTunDevice { owner, rx_rx }, adapter_name.to_string(), guard))
+    Ok((
+        WindowsTunDevice {
+            owner,
+            rx_rx,
+            stop_flag,
+            reader_thread: Some(reader_thread),
+        },
+        adapter_name.to_string(),
+        guard,
+    ))
 }
 
 impl TunIo for WindowsTunDevice {
@@ -440,8 +550,11 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if handle.is_null() {
         return false;
     }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     unsafe { CloseHandle(handle) };
-    true
+    const STILL_ACTIVE: u32 = 259;
+    ok != 0 && exit_code == STILL_ACTIVE
 }
 
 pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
@@ -499,7 +612,7 @@ impl PidLookup for WindowsPidLookup {
         tracked_pids: &[u32],
     ) -> Option<u32> {
         let tracked_set: HashSet<u32> = tracked_pids.iter().copied().collect();
-        let mut size: u32 = 0;
+        let mut size: u32;
         let af = if src_ip.is_ipv6() {
             AF_INET6 as u32
         } else {
@@ -507,31 +620,44 @@ impl PidLookup for WindowsPidLookup {
         };
 
         if !is_udp {
-            unsafe {
-                GetExtendedTcpTable(
-                    std::ptr::null_mut(),
-                    &mut size,
-                    0,
-                    af,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                );
+            let mut buf: Vec<u32> = Vec::new();
+            let mut got_table = false;
+            for _ in 0..3 {
+                size = 0;
+                unsafe {
+                    GetExtendedTcpTable(
+                        std::ptr::null_mut(),
+                        &mut size,
+                        0,
+                        af,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    );
+                }
+                if size == 0 {
+                    return None;
+                }
+                buf.resize(((size as usize) + 3) / 4 + 256, 0);
+                size = (buf.len() * 4) as u32;
+                let rc = unsafe {
+                    GetExtendedTcpTable(
+                        buf.as_mut_ptr() as *mut c_void,
+                        &mut size,
+                        0,
+                        af,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                if rc == NO_ERROR {
+                    got_table = true;
+                    break;
+                }
+                if rc != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
             }
-            if size == 0 {
-                return None;
-            }
-            let mut buf = vec![0u8; size as usize];
-            let rc = unsafe {
-                GetExtendedTcpTable(
-                    buf.as_mut_ptr() as *mut c_void,
-                    &mut size,
-                    0,
-                    af,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            };
-            if rc != NO_ERROR {
+            if !got_table {
                 return None;
             }
             if src_ip.is_ipv6() {
@@ -564,31 +690,44 @@ impl PidLookup for WindowsPidLookup {
                 }
             }
         } else {
-            unsafe {
-                GetExtendedUdpTable(
-                    std::ptr::null_mut(),
-                    &mut size,
-                    0,
-                    af,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                );
+            let mut buf: Vec<u32> = Vec::new();
+            let mut got_table = false;
+            for _ in 0..3 {
+                size = 0;
+                unsafe {
+                    GetExtendedUdpTable(
+                        std::ptr::null_mut(),
+                        &mut size,
+                        0,
+                        af,
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    );
+                }
+                if size == 0 {
+                    return None;
+                }
+                buf.resize(((size as usize) + 3) / 4 + 256, 0);
+                size = (buf.len() * 4) as u32;
+                let rc = unsafe {
+                    GetExtendedUdpTable(
+                        buf.as_mut_ptr() as *mut c_void,
+                        &mut size,
+                        0,
+                        af,
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    )
+                };
+                if rc == NO_ERROR {
+                    got_table = true;
+                    break;
+                }
+                if rc != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
             }
-            if size == 0 {
-                return None;
-            }
-            let mut buf = vec![0u8; size as usize];
-            let rc = unsafe {
-                GetExtendedUdpTable(
-                    buf.as_mut_ptr() as *mut c_void,
-                    &mut size,
-                    0,
-                    af,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            };
-            if rc != NO_ERROR {
+            if !got_table {
                 return None;
             }
             if src_ip.is_ipv6() {

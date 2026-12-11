@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use shared::{ProxyConfig, ProxyKind};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -26,12 +26,12 @@ impl SocketBinder for NoopBinder {
     }
 }
 
-pub fn resolve_host_ipv4_or_any(host: &str, port: u16) -> Result<SocketAddr> {
+pub async fn resolve_host_ipv4_or_any(host: &str, port: u16) -> Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
         .with_context(|| format!("failed to resolve proxy host {host}:{port}"))?
         .collect();
     addrs
@@ -42,38 +42,32 @@ pub fn resolve_host_ipv4_or_any(host: &str, port: u16) -> Result<SocketAddr> {
         .with_context(|| format!("no addresses resolved for {host}:{port}"))
 }
 
-pub fn connect_tcp_bound(
+pub async fn connect_tcp_bound(
     addr: SocketAddr,
     binder: &dyn SocketBinder,
-) -> impl std::future::Future<Output = Result<TcpStream>> + Send {
+) -> Result<TcpStream> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
     };
-    let sock_res = (|| -> io::Result<Socket> {
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_nonblocking(true)?;
-        sock.set_nodelay(true)?;
-        binder.bind_socket(&sock, addr.is_ipv6())?;
-        Ok(sock)
-    })();
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    binder.bind_socket(&sock, addr.is_ipv6())?;
 
-    async move {
-        let sock = sock_res?;
-        let std_stream: std::net::TcpStream = match sock.connect(&addr.into()) {
-            Ok(()) => sock.into(),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(36) /* EINPROGRESS */ || e.raw_os_error() == Some(115) || e.raw_os_error() == Some(10035) => {
-                sock.into()
-            }
-            Err(e) => return Err(e.into()),
+    // Windows ConnectEx + IP_UNICAST_IF require the socket to be locally bound before connecting.
+    #[cfg(windows)]
+    {
+        let local_bind = match addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        let stream = TcpStream::from_std(std_stream)?;
-        stream.writable().await?;
-        if let Some(err) = stream.take_error()? {
-            return Err(err.into());
-        }
-        Ok(stream)
+        sock.bind(&local_bind.into())?;
     }
+
+    let tokio_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
+    let stream = tokio_sock.connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 pub fn bind_udp_bound(binder: &dyn SocketBinder) -> Result<UdpSocket> {
@@ -171,7 +165,7 @@ pub async fn test_proxy(proxy: &ProxyConfig, binder: &dyn SocketBinder) -> Proxy
         async {
             match proxy.kind {
                 ProxyKind::Direct => {
-                    let ipify_addr = resolve_host_ipv4_or_any("api.ipify.org", 80)?;
+                    let ipify_addr = resolve_host_ipv4_or_any("api.ipify.org", 80).await?;
                     let stream = connect_tcp_bound(ipify_addr, binder).await?;
                     let exit_ip = fetch_exit_ip_over_stream(stream).await;
                     Ok((exit_ip, "Direct TCP OK".to_string()))

@@ -248,6 +248,45 @@ impl RouterEngine {
                                     &mut last_pid_refresh,
                                 );
 
+                                // Intercept IPv6 DNS queries from proxied profiles before IPv6 block/proxy rules
+                                // so DNS resolution stays inside the proxy tunnel and AAAA leaks are guarded.
+                                if dst_port == 53 {
+                                    if let RouteDecision::Proxy { profile_id, proxy } = &decision {
+                                        policy.inc_dns_proxied(*profile_id);
+                                        if proxy.ipv6_mode == Ipv6Mode::Block
+                                            && parse_first_qtype(&payload) == Some(QTYPE_AAAA)
+                                        {
+                                            if let Some(synth) = synthesize_empty_noerror(&payload) {
+                                                let pkt_out = build_ipv6_udp_packet(
+                                                    dst_ip, src_ip, 53, src_port, &synth,
+                                                );
+                                                let _ = tun.send_packet(&pkt_out).await;
+                                            }
+                                            continue;
+                                        }
+
+                                        let reply_tx = udp_reply_tx.clone();
+                                        let binder_c = Arc::clone(&binder);
+                                        let decision_c = decision.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(dns_resp) = resolve_dns_over_tcp_proxy(
+                                                &payload,
+                                                Ipv4Addr::new(1, 1, 1, 1),
+                                                &decision_c,
+                                                binder_c.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                let pkt_out = build_ipv6_udp_packet(
+                                                    dst_ip, src_ip, 53, src_port, &dns_resp,
+                                                );
+                                                let _ = reply_tx.send(pkt_out).await;
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                }
+
                                 match &decision {
                                     RouteDecision::Proxy { profile_id, proxy }
                                         if proxy.ipv6_mode == Ipv6Mode::Block =>
@@ -280,6 +319,9 @@ impl RouterEngine {
                                                 sock_rx.recv_from(&mut buf).await
                                             {
                                                 if let SocketAddr::V6(peer_v6) = peer {
+                                                    if n > 1432 {
+                                                        continue;
+                                                    }
                                                     let pkt_out = build_ipv6_udp_packet(
                                                         *peer_v6.ip(),
                                                         src_ip,
@@ -427,6 +469,9 @@ impl RouterEngine {
                                                     sock_rx.recv_from(&mut buf).await
                                                 {
                                                     if let SocketAddr::V4(peer_v4) = peer {
+                                                        if n > 1452 {
+                                                            continue;
+                                                        }
                                                         let pkt_out = build_ipv4_udp_packet(
                                                             *peer_v4.ip(),
                                                             src_ip,
@@ -553,6 +598,9 @@ impl RouterEngine {
                                     if let Some((r_ip, r_port, body)) =
                                         decode_socks5_udp_datagram(&buf[..n])
                                     {
+                                        if body.len() > 1452 {
+                                            continue;
+                                        }
                                         pol.add_rx(profile_id, body.len() as u64);
                                         let pkt_out = build_ipv4_udp_packet(
                                             r_ip, src_ip, r_port, src_port, body,
@@ -768,6 +816,85 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         let stats = policy.snapshot_stats();
         assert_eq!(stats[0].blocked_udp, 2);
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_dns_aaaa_query_is_synthesized_when_blocked() {
+        let policy = PolicyTable::new();
+        let profile_id = Uuid::new_v4();
+        policy.register_profile(
+            profile_id,
+            "V6DnsTest".to_string(),
+            100,
+            ProxyConfig {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                block_ipv6_dns: true,
+                ipv6_mode: Ipv6Mode::Block,
+            },
+        );
+
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let tun = MemoryTun { in_rx, out_tx };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let pid_lookup = Arc::new(MockPidLookup {
+            root_pid: 100,
+            child_pid: 200,
+            udp_port: 55555,
+        });
+
+        let pol_c = policy.clone();
+        let handle = tokio::spawn(async move {
+            let _ = RouterEngine::run(
+                tun,
+                Ipv4Addr::new(10, 88, 0, 2),
+                pid_lookup,
+                Arc::new(NoopBinder),
+                pol_c,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        // Build DNS AAAA query payload (QTYPE = 28)
+        let mut dns_q = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        dns_q.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+        dns_q.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
+        dns_q.extend_from_slice(&1u16.to_be_bytes());
+
+        let src6 = Ipv6Addr::new(0xfd00, 0x88, 0, 0, 0, 0, 0, 2);
+        let dns6 = Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
+        let pkt = build_ipv6_udp_packet(src6, dns6, 55555, 53, &dns_q);
+        in_tx.send(pkt).await.unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip6 = parse_ipv6(&reply).unwrap();
+        assert_eq!(ip6.next_header, PROTO_UDP);
+        assert_eq!(ip6.src_ip, dns6);
+        assert_eq!(ip6.dst_ip, src6);
+        let udp = parse_udp(ip6.payload).unwrap();
+        assert_eq!(udp.src_port, 53);
+        assert_eq!(udp.dst_port, 55555);
+        assert_eq!(&udp.payload[0..2], &[0x12, 0x34]);
+        assert_eq!(udp.payload[2] & 0x80, 0x80); // QR=1
+        assert_eq!(udp.payload[3] & 0x0F, 0); // NOERROR
+        assert_eq!(u16::from_be_bytes([udp.payload[6], udp.payload[7]]), 0); // ANCOUNT=0
+
+        let stats = policy.snapshot_stats();
+        assert_eq!(stats[0].dns_proxied, 1);
 
         let _ = shutdown_tx.send(());
         let _ = handle.await;

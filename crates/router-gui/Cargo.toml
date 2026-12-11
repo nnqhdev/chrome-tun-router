@@ -21,5 +21,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

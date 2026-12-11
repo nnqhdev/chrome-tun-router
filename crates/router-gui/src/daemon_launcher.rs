@@ -31,6 +31,31 @@ pub fn find_daemon_binary() -> Result<PathBuf> {
     );
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_log_tail(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|content| {
+            let lines: Vec<&str> = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines
+                .iter()
+                .rev()
+                .take(5)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "no log output".to_string())
+}
+
 #[cfg(target_os = "macos")]
 fn escape_sh_single(s: &str) -> String {
     s.replace('\'', "'\\''")
@@ -63,7 +88,15 @@ pub fn start_daemon_elevated() -> Result<String> {
         .context("failed to invoke macOS authorization prompt (osascript)")?;
 
     if out.status.success() {
-        return Ok(format!("Started router-daemon ({})", bin.display()));
+        let endpoint = shared::default_ipc_endpoint();
+        for _ in 0..40 {
+            if std::os::unix::net::UnixStream::connect(&endpoint).is_ok() {
+                return Ok(format!("Started router-daemon ({})", bin.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let log_tail = read_log_tail(std::path::Path::new("/tmp/chrome-tun-router-daemon.log"));
+        bail!("router-daemon failed to start (check permissions/VPN conflict): {log_tail}");
     }
 
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -91,7 +124,24 @@ pub fn start_daemon_elevated() -> Result<String> {
         .context("failed to invoke Windows UAC prompt via PowerShell")?;
 
     if out.status.success() {
-        return Ok(format!("Started router-daemon ({})", bin.display()));
+        let endpoint = shared::default_ipc_endpoint();
+        const ERROR_PIPE_BUSY: i32 = 231;
+        for _ in 0..40 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&endpoint)
+            {
+                Ok(_) => return Ok(format!("Started router-daemon ({})", bin.display())),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    return Ok(format!("Started router-daemon ({})", bin.display()));
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        let log_path = std::env::temp_dir().join("chrome-tun-router-daemon.log");
+        let log_tail = read_log_tail(&log_path);
+        bail!("router-daemon.exe failed to start: {log_tail}");
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     bail!("UAC prompt declined or failed: {}", stderr.trim());
