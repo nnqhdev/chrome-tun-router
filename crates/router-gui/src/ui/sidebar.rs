@@ -1,6 +1,5 @@
 use crate::app::{RouterApp, UiEvent};
 use crate::i18n::{t, Lang};
-use crate::ui::import_modal::ImportDraft;
 use egui::{Color32, RichText};
 
 pub fn render_header(app: &mut RouterApp, ui: &mut egui::Ui) {
@@ -151,15 +150,6 @@ pub fn render_header(app: &mut RouterApp, ui: &mut egui::Ui) {
 
             ui.add_space(4.0);
 
-            let logs_label = if app.show_logs {
-                t(lang, "Hide Logs", "Ẩn nhật ký")
-            } else {
-                t(lang, "Logs", "Nhật ký")
-            };
-            if ui.selectable_label(app.show_logs, logs_label).clicked() {
-                app.show_logs = !app.show_logs;
-            }
-
             ui.separator();
 
             let new_label = t(lang, "+ New Profile", "+ Hồ sơ mới");
@@ -172,22 +162,7 @@ pub fn render_header(app: &mut RouterApp, ui: &mut egui::Ui) {
                 .fill(accent)
                 .stroke(egui::Stroke::NONE);
             if ui.add(new_btn).on_hover_text(new_tip).clicked() {
-                app.import_draft = None;
                 app.open_new_profile_modal();
-            }
-
-            let import_tip = if cfg!(target_os = "macos") {
-                "Cmd+I"
-            } else {
-                "Ctrl+I"
-            };
-            if ui
-                .button(t(lang, "Import", "Nhập list"))
-                .on_hover_text(import_tip)
-                .clicked()
-            {
-                app.modal_draft = None;
-                app.import_draft = Some(ImportDraft::new());
             }
 
             let has_proxies = app

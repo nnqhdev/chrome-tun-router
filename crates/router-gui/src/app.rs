@@ -2,8 +2,7 @@ use crate::chrome::launch_chrome;
 use crate::daemon_launcher::start_daemon_elevated;
 use crate::i18n::{t, Lang};
 use crate::ipc_client::{default_endpoint, send_ipc_request};
-use crate::ui::import_modal::{render_import_modal, ImportDraft};
-use crate::ui::logs_panel::render_bottom_panel;
+use crate::ui::logs_panel::render_logs_dock;
 use crate::ui::profile_list::render_profile_list;
 use crate::ui::profile_modal::{render_profile_modal, ProfileDraft};
 use crate::ui::sidebar::render_header;
@@ -53,9 +52,8 @@ pub struct RouterApp {
     pub proxy_test_results: HashMap<Uuid, ProxyTestResult>,
     pub testing_profiles: HashSet<Uuid>,
     pub modal_draft: Option<ProfileDraft>,
-    pub import_draft: Option<ImportDraft>,
     pub lang: Lang,
-    pub show_logs: bool,
+    pub logs_expanded: bool,
     pub bottom_tab: BottomTab,
     pub gui_logs: VecDeque<LogEntry>,
     pub logo_texture: Option<egui::TextureHandle>,
@@ -112,6 +110,10 @@ impl RouterApp {
             .storage
             .and_then(|s| eframe::get_value(s, "lang"))
             .unwrap_or_default();
+        let logs_expanded: bool = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "logs_expanded"))
+            .unwrap_or(true);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let logo_texture = load_header_logo(&cc.egui_ctx);
 
@@ -127,9 +129,8 @@ impl RouterApp {
             proxy_test_results: HashMap::new(),
             testing_profiles: HashSet::new(),
             modal_draft: None,
-            import_draft: None,
             lang,
-            show_logs: false,
+            logs_expanded,
             bottom_tab: BottomTab::Logs,
             gui_logs: VecDeque::with_capacity(100),
             logo_texture,
@@ -165,18 +166,6 @@ impl RouterApp {
     pub fn show_banner(&mut self, is_error: bool, msg: impl Into<String>) {
         self.status_banner = Some((is_error, msg.into()));
         self.banner_since = Instant::now();
-    }
-
-    pub fn add_profiles_bulk(&mut self, new_profiles: Vec<Profile>) {
-        if new_profiles.is_empty() {
-            return;
-        }
-        let count = new_profiles.len();
-        self.profiles.extend(new_profiles);
-        self.push_gui_log("INFO", format!("Imported {count} profile(s)"));
-        if let Err(e) = self.store.save(&self.profiles) {
-            self.push_gui_log("ERROR", format!("Failed to save profiles: {e}"));
-        }
     }
 
     pub fn is_profile_running(&self, id: Uuid) -> bool {
@@ -478,16 +467,7 @@ impl eframe::App for RouterApp {
                 render_header(self, ui);
             });
 
-        if self.show_logs {
-            egui::TopBottomPanel::bottom("bottom_logs")
-                .resizable(true)
-                .default_height(150.0)
-                .min_height(100.0)
-                .max_height(300.0)
-                .show(ctx, |ui| {
-                    render_bottom_panel(self, ui);
-                });
-        }
+        render_logs_dock(self, ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12)))
@@ -496,29 +476,22 @@ impl eframe::App for RouterApp {
             });
 
         render_profile_modal(self, ctx);
-        render_import_modal(self, ctx);
 
-        if self.modal_draft.is_none() && self.import_draft.is_none() {
-            if ctx.input_mut(|i| {
+        if self.modal_draft.is_none()
+            && ctx.input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(
                     egui::Modifiers::COMMAND,
                     egui::Key::N,
                 ))
-            }) {
-                self.open_new_profile_modal();
-            } else if ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::I,
-                ))
-            }) {
-                self.import_draft = Some(ImportDraft::new());
-            }
+            })
+        {
+            self.open_new_profile_modal();
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "lang", &self.lang);
+        eframe::set_value(storage, "logs_expanded", &self.logs_expanded);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

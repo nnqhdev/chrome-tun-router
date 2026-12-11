@@ -1,6 +1,5 @@
 use crate::app::{RouterApp, UiEvent};
 use crate::i18n::{t, Lang};
-use crate::ui::import_modal::ImportDraft;
 use egui::{Color32, RichText};
 use shared::ProxyKind;
 use uuid::Uuid;
@@ -76,7 +75,7 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let total_btn_w = 240.0;
+                let total_btn_w = 120.0;
                 let pad = ((ui.available_width() - total_btn_w) / 2.0).max(0.0);
                 ui.add_space(pad);
                 let new_btn = egui::Button::new(
@@ -84,12 +83,7 @@ pub fn render_profile_list(app: &mut RouterApp, ui: &mut egui::Ui) {
                 )
                 .fill(accent);
                 if ui.add(new_btn).clicked() {
-                    app.import_draft = None;
                     app.open_new_profile_modal();
-                }
-                if ui.button(t(lang, "Import list", "Nhập danh sách")).clicked() {
-                    app.modal_draft = None;
-                    app.import_draft = Some(ImportDraft::new());
                 }
             });
         });
