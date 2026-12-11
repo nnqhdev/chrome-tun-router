@@ -1,6 +1,6 @@
 use crate::platform::{
     collect_descendant_pids, detect_physical_network, is_pid_alive, make_pid_lookup,
-    make_socket_binder, setup_platform_tun, RouteGuard,
+    make_socket_binder, setup_platform_tun, terminate_process_tree, RouteGuard,
 };
 use router_core::{PolicyTable, RouterEngine};
 use shared::{DaemonStatus, IpcRequest, IpcResponse, LogEntry, ProfileRuntimeStats};
@@ -145,8 +145,34 @@ impl DaemonService {
         Ok(summary)
     }
 
+    async fn kill_proxied_profiles(&self) -> usize {
+        let proxied = self.policy.proxied_root_pids();
+        if proxied.is_empty() {
+            return 0;
+        }
+        let count = proxied.len();
+        for &(profile_id, root_pid) in &proxied {
+            let _ = tokio::task::spawn_blocking(move || terminate_process_tree(root_pid)).await;
+            self.policy.unregister_profile(profile_id);
+        }
+        for _ in 0..10 {
+            let still_alive = proxied.iter().any(|&(_, pid)| is_pid_alive(pid));
+            if !still_alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let msg = format!(
+            "Kill-switch: terminated {count} proxied Chrome profile(s) before stopping TUN"
+        );
+        self.push_log("WARN", msg.clone());
+        info!("{msg}");
+        count
+    }
+
     pub async fn stop_tun(&self) -> String {
         let mut guard = self.tun.lock().await;
+        self.kill_proxied_profiles().await;
         if let Some(mut rt) = guard.take() {
             if let Some(tx) = rt.shutdown_tx.take() {
                 let _ = tx.send(());
@@ -218,6 +244,12 @@ impl DaemonService {
                 root_pid,
                 proxy,
             } => {
+                if proxy.kind != shared::ProxyKind::Direct && self.tun.lock().await.is_none() {
+                    return IpcResponse::Error {
+                        message: "TUN is not running; refusing to register proxied profile"
+                            .to_string(),
+                    };
+                }
                 self.policy
                     .register_profile(profile_id, profile_name.clone(), root_pid, proxy.clone());
                 let pids = tokio::task::spawn_blocking(move || collect_descendant_pids(root_pid))
@@ -233,6 +265,19 @@ impl DaemonService {
                 IpcResponse::Ok { message: msg }
             }
             IpcRequest::UnregisterProfile { profile_id } => {
+                if let Some((root_pid, tracked)) = self.policy.profile_pids_if_proxied(profile_id) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if is_pid_alive(root_pid) {
+                            terminate_process_tree(root_pid);
+                        }
+                        for pid in tracked {
+                            if pid > 1 && is_pid_alive(pid) {
+                                terminate_process_tree(pid);
+                            }
+                        }
+                    })
+                    .await;
+                }
                 let removed = self.policy.unregister_profile(profile_id);
                 let msg = format!("Unregistered profile {profile_id} (existed={removed})");
                 self.push_log("INFO", msg.clone());

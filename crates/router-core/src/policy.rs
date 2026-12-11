@@ -139,6 +139,25 @@ impl PolicyTable {
             .collect()
     }
 
+    pub fn proxied_root_pids(&self) -> Vec<(Uuid, u32)> {
+        let guard = self.inner.read().expect("policy lock poisoned");
+        guard
+            .profiles
+            .iter()
+            .filter(|(_, p)| p.proxy.kind != ProxyKind::Direct)
+            .map(|(&id, p)| (id, p.root_pid))
+            .collect()
+    }
+
+    pub fn profile_pids_if_proxied(&self, profile_id: Uuid) -> Option<(u32, Vec<u32>)> {
+        let guard = self.inner.read().expect("policy lock poisoned");
+        let entry = guard.profiles.get(&profile_id)?;
+        if entry.proxy.kind == ProxyKind::Direct {
+            return None;
+        }
+        Some((entry.root_pid, entry.tracked_pids.clone()))
+    }
+
     pub fn resolve_pid(&self, pid: u32) -> RouteDecision {
         let guard = self.inner.read().expect("policy lock poisoned");
         let Some(&profile_id) = guard.pid_to_profile.get(&pid) else {
@@ -258,5 +277,43 @@ mod tests {
 
         assert!(table.unregister_profile(pid_a));
         assert_eq!(table.resolve_pid(102), RouteDecision::Direct);
+    }
+
+    #[test]
+    fn proxied_root_pids_excludes_direct_profiles() {
+        let table = PolicyTable::new();
+        let direct_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+
+        table.register_profile(
+            direct_id,
+            "Direct".to_string(),
+            100,
+            ProxyConfig::direct(),
+        );
+        table.register_profile(
+            proxy_id,
+            "Proxied".to_string(),
+            200,
+            ProxyConfig {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                username: None,
+                password: None,
+                udp_enabled: false,
+                block_ipv6_dns: true,
+                ipv6_mode: shared::Ipv6Mode::Block,
+            },
+        );
+        table.update_tracked_pids(proxy_id, vec![200, 201]);
+
+        let proxied = table.proxied_root_pids();
+        assert_eq!(proxied, vec![(proxy_id, 200)]);
+        assert!(table.profile_pids_if_proxied(direct_id).is_none());
+        assert_eq!(
+            table.profile_pids_if_proxied(proxy_id),
+            Some((200, vec![200, 201]))
+        );
     }
 }

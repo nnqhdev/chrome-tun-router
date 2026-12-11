@@ -1,11 +1,167 @@
 use crate::policy::RouteDecision;
 use crate::proxy::{dial_tcp, SocketBinder};
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
 
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+
+pub fn extract_question_key(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) == 0 {
+        return None;
+    }
+    let mut key = Vec::with_capacity(32);
+    let mut idx = 12;
+    while idx < query.len() {
+        let label_len = query[idx];
+        if label_len == 0 {
+            key.push(0);
+            idx += 1;
+            break;
+        }
+        if (label_len & 0xC0) == 0xC0 {
+            if idx + 2 > query.len() {
+                return None;
+            }
+            key.push(query[idx]);
+            key.push(query[idx + 1]);
+            idx += 2;
+            break;
+        }
+        let end = idx + 1 + label_len as usize;
+        if end > query.len() {
+            return None;
+        }
+        key.push(label_len);
+        for &b in &query[idx + 1..end] {
+            key.push(b.to_ascii_lowercase());
+        }
+        idx = end;
+    }
+    if idx + 4 > query.len() {
+        return None;
+    }
+    key.extend_from_slice(&query[idx..idx + 4]);
+    Some(key)
+}
+
+fn skip_dns_name(pkt: &[u8], mut idx: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while idx < pkt.len() && steps < 128 {
+        steps += 1;
+        let label_len = pkt[idx];
+        if label_len == 0 {
+            return Some(idx + 1);
+        }
+        if (label_len & 0xC0) == 0xC0 {
+            return (idx + 2 <= pkt.len()).then_some(idx + 2);
+        }
+        idx = idx.checked_add(1 + label_len as usize)?;
+    }
+    None
+}
+
+fn extract_positive_ttl(resp: &[u8]) -> Option<Duration> {
+    if resp.len() < 12 {
+        return None;
+    }
+    if (resp[2] & 0x80) == 0 || (resp[3] & 0x0F) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return None;
+    }
+
+    let mut idx = 12;
+    for _ in 0..qdcount {
+        idx = skip_dns_name(resp, idx)?;
+        if idx + 4 > resp.len() {
+            return None;
+        }
+        idx += 4;
+    }
+
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        let Some(after_name) = skip_dns_name(resp, idx) else {
+            break;
+        };
+        if after_name + 10 > resp.len() {
+            break;
+        }
+        let ttl = u32::from_be_bytes([
+            resp[after_name + 4],
+            resp[after_name + 5],
+            resp[after_name + 6],
+            resp[after_name + 7],
+        ]);
+        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+        let rdlength = u16::from_be_bytes([resp[after_name + 8], resp[after_name + 9]]) as usize;
+        if after_name + 10 + rdlength > resp.len() {
+            break;
+        }
+        idx = after_name + 10 + rdlength;
+    }
+
+    let secs = min_ttl.unwrap_or(60).clamp(30, 300) as u64;
+    Some(Duration::from_secs(secs))
+}
+
+#[derive(Default)]
+pub struct DnsCache {
+    entries: Mutex<HashMap<(Uuid, Vec<u8>), (Vec<u8>, Instant)>>,
+}
+
+impl DnsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, profile_id: Uuid, query: &[u8]) -> Option<Vec<u8>> {
+        if query.len() < 2 {
+            return None;
+        }
+        let key = (profile_id, extract_question_key(query)?);
+        let now = Instant::now();
+        let mut guard = self.entries.lock().expect("dns cache lock poisoned");
+        if let Some((resp, expires)) = guard.get(&key) {
+            if now < *expires && resp.len() >= 2 {
+                let mut out = resp.clone();
+                out[0] = query[0];
+                out[1] = query[1];
+                return Some(out);
+            }
+        }
+        guard.remove(&key);
+        None
+    }
+
+    pub fn insert(&self, profile_id: Uuid, query: &[u8], resp: &[u8]) {
+        let Some(qkey) = extract_question_key(query) else {
+            return;
+        };
+        let Some(ttl) = extract_positive_ttl(resp) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut guard = self.entries.lock().expect("dns cache lock poisoned");
+        if guard.len() >= MAX_DNS_CACHE_ENTRIES {
+            guard.retain(|_, (_, expires)| *expires > now);
+            if guard.len() >= MAX_DNS_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert((profile_id, qkey), (resp.to_vec(), now + ttl));
+    }
+}
 
 pub fn parse_first_qtype(query: &[u8]) -> Option<u16> {
     if query.len() < 12 {
@@ -89,7 +245,7 @@ pub async fn resolve_dns_over_tcp_proxy(
         dst_ip
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let mut stream = dial_tcp(decision, IpAddr::V4(target_dns), 53, binder)
             .await
             .with_context(|| format!("DNS-over-TCP dial to {target_dns}:53 failed"))?;
@@ -111,7 +267,7 @@ pub async fn resolve_dns_over_tcp_proxy(
         Ok(resp)
     })
     .await
-    .map_err(|_| anyhow::anyhow!("DNS-over-TCP query to {target_dns}:53 timed out after 5s"))?
+    .map_err(|_| anyhow::anyhow!("DNS-over-TCP query to {target_dns}:53 timed out after 8s"))?
 }
 
 #[cfg(test)]
@@ -174,5 +330,45 @@ mod tests {
         s.read_exact(&mut r).await.unwrap();
         assert_eq!(&r[0..2], &[0xAB, 0xCD]);
         let _ = NoopBinder;
+    }
+
+    #[test]
+    fn dns_cache_rewrites_txid_and_isolates_profiles() {
+        let cache = DnsCache::new();
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let q1 = sample_dns_query(QTYPE_A);
+        let mut q2 = q1.clone();
+        q2[0] = 0x12;
+        q2[1] = 0x34;
+
+        // Empty NOERROR (ANCOUNT=0) must not be cached.
+        let empty_resp = synthesize_empty_noerror(&q1).unwrap();
+        cache.insert(p1, &q1, &empty_resp);
+        assert!(cache.get(p1, &q2).is_none());
+
+        // Valid A response with ANCOUNT=1 and TTL=120s.
+        let mut ok_resp = empty_resp.clone();
+        ok_resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ok_resp.extend_from_slice(&[
+            0xC0, 0x0C, // name pointer
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x00, 0x78, // TTL = 120
+            0x00, 0x04, // RDLENGTH = 4
+            93, 184, 216, 34,
+        ]);
+
+        cache.insert(p1, &q1, &ok_resp);
+        let hit = cache.get(p1, &q2).expect("cache hit for same profile");
+        assert_eq!(&hit[0..2], &[0x12, 0x34]);
+        assert_eq!(&hit[2..], &ok_resp[2..]);
+        assert!(cache.get(p2, &q2).is_none(), "must isolate profiles");
+
+        // NXDOMAIN (RCODE=3) must not be cached.
+        let mut nx_resp = ok_resp.clone();
+        nx_resp[3] = (nx_resp[3] & 0xF0) | 3;
+        cache.insert(p2, &q2, &nx_resp);
+        assert!(cache.get(p2, &q2).is_none());
     }
 }

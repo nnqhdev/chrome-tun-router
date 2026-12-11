@@ -242,42 +242,108 @@ impl RouterApp {
         }
     }
 
+    fn is_profile_proxied(&self, id: Uuid) -> bool {
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(true, |p| p.proxy.kind != shared::ProxyKind::Direct)
+    }
+
+    fn has_running_proxied_profiles(&self) -> bool {
+        self.running_children
+            .keys()
+            .any(|&id| self.is_profile_proxied(id))
+    }
+
+    fn kill_all_proxied_profiles(&mut self, banner_en: &'static str, banner_vi: &'static str) -> usize {
+        let proxied_ids: Vec<Uuid> = self
+            .running_children
+            .keys()
+            .copied()
+            .filter(|&id| self.is_profile_proxied(id))
+            .collect();
+        if proxied_ids.is_empty() {
+            return 0;
+        }
+        let count = proxied_ids.len();
+        for id in proxied_ids {
+            if let Some(mut child) = self.running_children.remove(&id) {
+                crate::chrome::kill_chrome_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let msg = t(self.lang, banner_en, banner_vi).to_string();
+        self.show_banner(true, msg.clone());
+        self.push_gui_log("WARN", msg);
+        count
+    }
+
     pub fn launch_profile(&mut self, id: Uuid) {
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
         let is_direct = profile.proxy.kind == shared::ProxyKind::Direct;
-        if !is_direct {
-            if !self.daemon_connected || !self.daemon_status.tun_running {
-                let msg = t(
-                    self.lang,
-                    "Proxy is OFF — click 'Proxy: OFF' in the header to turn it ON first.",
-                    "Proxy đang TẮT — bấm nút 'Proxy: TẮT' trên thanh tiêu đề để bật trước.",
-                )
-                .to_string();
-                self.show_banner(true, msg.clone());
-                self.push_gui_log("WARN", msg);
-                return;
-            }
+        if !is_direct && (!self.daemon_connected || !self.daemon_status.tun_running) {
+            let msg = t(
+                self.lang,
+                "Proxy is OFF — click 'Proxy: OFF' in the header to turn it ON first.",
+                "Proxy đang TẮT — bấm nút 'Proxy: TẮT' trên thanh tiêu đề để bật trước.",
+            )
+            .to_string();
+            self.show_banner(true, msg.clone());
+            self.push_gui_log("WARN", msg);
+            return;
         }
 
         match launch_chrome(&profile) {
-            Ok(child) => {
+            Ok(mut child) => {
                 let root_pid = child.id();
+                if !is_direct {
+                    let req = IpcRequest::RegisterProfile {
+                        profile_id: id,
+                        profile_name: profile.name.clone(),
+                        root_pid,
+                        proxy: profile.proxy.clone(),
+                    };
+                    let reg_res = self
+                        .rt
+                        .block_on(send_ipc_request(&self.endpoint, req));
+                    let err_msg = match reg_res {
+                        Ok(IpcResponse::Ok { .. }) => None,
+                        Ok(IpcResponse::Error { message }) => Some(message),
+                        Ok(_) => Some("Unexpected IPC response from daemon".to_string()),
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    if let Some(detail) = err_msg {
+                        crate::chrome::kill_chrome_tree(root_pid);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let msg = t(
+                            self.lang,
+                            "Cannot register proxy with daemon — closed Chrome to prevent real-IP leak.",
+                            "Không thể đăng ký proxy với daemon — đã đóng Chrome để tránh lộ IP thật.",
+                        )
+                        .to_string();
+                        self.show_banner(true, msg.clone());
+                        self.push_gui_log("ERROR", format!("{msg} ({detail})"));
+                        return;
+                    }
+                } else if self.daemon_connected {
+                    self.dispatch_ipc(IpcRequest::RegisterProfile {
+                        profile_id: id,
+                        profile_name: profile.name.clone(),
+                        root_pid,
+                        proxy: profile.proxy,
+                    });
+                }
+
                 self.status_banner = None;
                 self.push_gui_log(
                     "INFO",
                     format!("Launched '{}' (PID {root_pid})", profile.name),
                 );
                 self.running_children.insert(id, child);
-                if self.daemon_connected {
-                    self.dispatch_ipc(IpcRequest::RegisterProfile {
-                        profile_id: id,
-                        profile_name: profile.name,
-                        root_pid,
-                        proxy: profile.proxy,
-                    });
-                }
             }
             Err(e) => {
                 let msg = match self.lang {
@@ -293,6 +359,7 @@ impl RouterApp {
     pub fn stop_profile(&mut self, id: Uuid) {
         if let Some(mut child) = self.running_children.remove(&id) {
             let pid = child.id();
+            crate::chrome::kill_chrome_tree(pid);
             let _ = child.kill();
             let _ = child.wait();
             self.push_gui_log("INFO", format!("Stopped Chrome PID {pid}"));
@@ -319,7 +386,13 @@ impl RouterApp {
                 });
             }
             UiEvent::StartTun => self.dispatch_ipc(IpcRequest::StartTun { tun_ip: None }),
-            UiEvent::StopTun => self.dispatch_ipc(IpcRequest::StopTun),
+            UiEvent::StopTun => {
+                self.kill_all_proxied_profiles(
+                    "Closed proxied Chrome profile(s) to prevent real-IP leak.",
+                    "Đã tự động đóng Chrome dùng proxy để tránh lộ IP thật.",
+                );
+                self.dispatch_ipc(IpcRequest::StopTun);
+            }
             UiEvent::TestProxy(id) => {
                 if self.testing_profiles.contains(&id) {
                     return;
@@ -393,12 +466,26 @@ impl RouterApp {
                     let was_tun_running = self.daemon_status.tun_running;
                     self.daemon_connected = true;
                     self.daemon_status = s;
-                    if !was_tun_running && self.daemon_status.tun_running {
+                    if !self.daemon_status.tun_running
+                        && (was_tun_running || self.has_running_proxied_profiles())
+                    {
+                        self.kill_all_proxied_profiles(
+                            "Proxy turned OFF — closed proxied Chrome profile(s) to prevent real-IP leak.",
+                            "Proxy đã tắt — đã tự động đóng Chrome dùng proxy để tránh lộ IP thật.",
+                        );
+                    } else if !was_tun_running && self.daemon_status.tun_running {
                         self.status_banner = None;
                     }
                 }
                 BgResult::StatusErr => {
+                    let was_connected = self.daemon_connected;
                     self.daemon_connected = false;
+                    if was_connected && self.has_running_proxied_profiles() {
+                        self.kill_all_proxied_profiles(
+                            "Lost connection to Proxy daemon — closed proxied Chrome profile(s) to protect your IP.",
+                            "Mất kết nối tới Proxy daemon — đã tự động đóng Chrome dùng proxy để bảo vệ IP thật.",
+                        );
+                    }
                 }
                 BgResult::DaemonStartDone(res) => {
                     self.starting_daemon = false;
@@ -449,7 +536,12 @@ impl RouterApp {
             self.status_banner = None;
         }
 
-        if self.last_poll.elapsed() >= Duration::from_secs(1) {
+        let poll_every = if self.has_running_proxied_profiles() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(1)
+        };
+        if self.last_poll.elapsed() >= poll_every {
             self.last_poll = Instant::now();
             let ep = self.endpoint.clone();
             let tx = self.bg_tx.clone();
@@ -506,6 +598,12 @@ impl eframe::App for RouterApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.daemon_connected && self.has_running_proxied_profiles() {
+            self.kill_all_proxied_profiles(
+                "Closed proxied Chrome profile(s) on exit.",
+                "Đã đóng Chrome dùng proxy khi thoát.",
+            );
+        }
         if self.daemon_connected
             && self.running_children.is_empty()
             && self.daemon_status.active_profiles.is_empty()

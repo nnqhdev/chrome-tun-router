@@ -1,5 +1,5 @@
 use crate::dns::{
-    parse_first_qtype, resolve_dns_over_tcp_proxy, synthesize_empty_noerror, QTYPE_AAAA,
+    parse_first_qtype, resolve_dns_over_tcp_proxy, synthesize_empty_noerror, DnsCache, QTYPE_AAAA,
 };
 use crate::netstack::{SmoltcpBridge, TcpTuple};
 use crate::packet::{
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub trait TunIo: Send {
@@ -168,6 +168,7 @@ impl RouterEngine {
         let mut udp_nat: HashMap<(Ipv4Addr, u16), UdpSenderEntry> = HashMap::new();
         let mut udp_nat_v6: HashMap<(Ipv6Addr, u16), DirectUdpV6Entry> = HashMap::new();
         let mut last_pid_refresh = Instant::now() - Duration::from_secs(1);
+        let dns_cache = Arc::new(DnsCache::new());
         let ipv6_uplink_ok = Arc::new(AtomicBool::new(false));
         let probe_task = {
             let flag = Arc::clone(&ipv6_uplink_ok);
@@ -316,11 +317,21 @@ impl RouterEngine {
                                             continue;
                                         }
 
+                                        if let Some(cached) = dns_cache.get(*profile_id, &payload) {
+                                            let pkt_out = build_ipv6_udp_packet(
+                                                dst_ip, src_ip, 53, src_port, &cached,
+                                            );
+                                            let _ = tun.send_packet(&pkt_out).await;
+                                            continue;
+                                        }
+
                                         let reply_tx = udp_reply_tx.clone();
                                         let binder_c = Arc::clone(&binder);
                                         let decision_c = decision.clone();
+                                        let dns_cache_c = Arc::clone(&dns_cache);
+                                        let pid = *profile_id;
                                         tokio::spawn(async move {
-                                            if let Ok(dns_resp) = resolve_dns_over_tcp_proxy(
+                                            match resolve_dns_over_tcp_proxy(
                                                 &payload,
                                                 Ipv4Addr::new(1, 1, 1, 1),
                                                 &decision_c,
@@ -328,10 +339,16 @@ impl RouterEngine {
                                             )
                                             .await
                                             {
-                                                let pkt_out = build_ipv6_udp_packet(
-                                                    dst_ip, src_ip, 53, src_port, &dns_resp,
-                                                );
-                                                let _ = reply_tx.send(pkt_out).await;
+                                                Ok(dns_resp) => {
+                                                    dns_cache_c.insert(pid, &payload, &dns_resp);
+                                                    let pkt_out = build_ipv6_udp_packet(
+                                                        dst_ip, src_ip, 53, src_port, &dns_resp,
+                                                    );
+                                                    let _ = reply_tx.send(pkt_out).await;
+                                                }
+                                                Err(e) => {
+                                                    warn!("proxied DNS query failed: {e:#}");
+                                                }
                                             }
                                         });
                                         continue;
@@ -491,11 +508,21 @@ impl RouterEngine {
                                         continue;
                                     }
 
+                                    if let Some(cached) = dns_cache.get(*profile_id, &payload) {
+                                        let pkt_out = build_ipv4_udp_packet(
+                                            dst_ip, src_ip, 53, src_port, &cached,
+                                        );
+                                        let _ = tun.send_packet(&pkt_out).await;
+                                        continue;
+                                    }
+
                                     let reply_tx = udp_reply_tx.clone();
                                     let binder_c = Arc::clone(&binder);
                                     let decision_c = decision.clone();
+                                    let dns_cache_c = Arc::clone(&dns_cache);
+                                    let pid = *profile_id;
                                     tokio::spawn(async move {
-                                        if let Ok(dns_resp) = resolve_dns_over_tcp_proxy(
+                                        match resolve_dns_over_tcp_proxy(
                                             &payload,
                                             dst_ip,
                                             &decision_c,
@@ -503,10 +530,16 @@ impl RouterEngine {
                                         )
                                         .await
                                         {
-                                            let pkt_out = build_ipv4_udp_packet(
-                                                dst_ip, src_ip, 53, src_port, &dns_resp,
-                                            );
-                                            let _ = reply_tx.send(pkt_out).await;
+                                            Ok(dns_resp) => {
+                                                dns_cache_c.insert(pid, &payload, &dns_resp);
+                                                let pkt_out = build_ipv4_udp_packet(
+                                                    dst_ip, src_ip, 53, src_port, &dns_resp,
+                                                );
+                                                let _ = reply_tx.send(pkt_out).await;
+                                            }
+                                            Err(e) => {
+                                                warn!("proxied DNS query failed: {e:#}");
+                                            }
                                         }
                                     });
                                     continue;

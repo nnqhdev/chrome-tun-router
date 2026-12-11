@@ -7,14 +7,15 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::warn;
 
 const TUN_MTU: usize = 1500;
-const SOCKET_BUF_BYTES: usize = 65536;
-const MAX_PENDING_WRITE_BYTES: usize = 128 * 1024;
+const SOCKET_BUF_BYTES: usize = 128 * 1024;
+const MAX_PENDING_WRITE_BYTES: usize = 256 * 1024;
 const TCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub type TcpTuple = (IpAddr, u16, IpAddr, u16);
@@ -109,6 +110,7 @@ struct ActiveTcpSession {
     pending_write: VecDeque<u8>,
     upstream_eof: bool,
     local_eof_sent: bool,
+    dial_failed: Arc<AtomicBool>,
     relay_task: tokio::task::JoinHandle<()>,
     last_activity: std::time::Instant,
 }
@@ -215,10 +217,18 @@ impl SmoltcpBridge {
             profile_id: profile_id_opt,
         };
 
+        let dial_failed = Arc::new(AtomicBool::new(false));
+        let dial_failed_c = Arc::clone(&dial_failed);
+        let dial_timeout = if matches!(decision_clone, RouteDecision::Proxy { .. }) {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(10)
+        };
+
         let relay_task = tokio::spawn(async move {
             let _tcp_guard = tcp_guard;
             let stream = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                dial_timeout,
                 dial_tcp(&decision_clone, dst_ip, dst_port, binder.as_ref()),
             )
             .await
@@ -226,10 +236,15 @@ impl SmoltcpBridge {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     warn!("upstream TCP dial {dst_ip}:{dst_port} failed: {e:#}");
+                    dial_failed_c.store(true, Ordering::Relaxed);
                     return;
                 }
                 Err(_) => {
-                    warn!("upstream TCP dial {dst_ip}:{dst_port} timed out after 10s");
+                    warn!(
+                        "upstream TCP dial {dst_ip}:{dst_port} timed out after {}s",
+                        dial_timeout.as_secs()
+                    );
+                    dial_failed_c.store(true, Ordering::Relaxed);
                     return;
                 }
             };
@@ -282,6 +297,7 @@ impl SmoltcpBridge {
                 pending_write: VecDeque::new(),
                 upstream_eof: false,
                 local_eof_sent: false,
+                dial_failed,
                 relay_task,
                 last_activity: std::time::Instant::now(),
             },
@@ -368,13 +384,14 @@ impl SmoltcpBridge {
                 }
             }
 
-            if sess.upstream_eof
-                && sess.pending_write.is_empty()
-                && matches!(sock.state(), TcpState::Established | TcpState::CloseWait)
-            {
-                sock.close();
-            } else if sess.upstream_eof && sock.state() == TcpState::SynReceived {
-                sock.abort();
+            if sess.upstream_eof && sess.pending_write.is_empty() {
+                if sess.dial_failed.load(Ordering::Relaxed) {
+                    sock.abort();
+                } else if matches!(sock.state(), TcpState::Established | TcpState::CloseWait) {
+                    sock.close();
+                } else if sock.state() == TcpState::SynReceived {
+                    sock.abort();
+                }
             }
 
             let stale_half_open = matches!(

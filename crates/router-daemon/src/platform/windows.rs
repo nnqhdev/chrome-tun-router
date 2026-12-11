@@ -32,7 +32,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 type WintunAdapterHandle = *mut c_void;
@@ -594,6 +595,25 @@ pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
         }
     }
     result
+}
+
+pub fn terminate_process_tree(root_pid: u32) {
+    if root_pid == 0 {
+        return;
+    }
+    let pids = collect_descendant_pids(root_pid);
+    for pid in pids.into_iter().rev() {
+        if pid == 0 {
+            continue;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            unsafe {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]

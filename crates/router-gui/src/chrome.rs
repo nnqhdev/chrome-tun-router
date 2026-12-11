@@ -83,3 +83,27 @@ pub fn launch_chrome(profile: &Profile) -> Result<Child> {
     cmd.spawn()
         .with_context(|| format!("failed to launch Chrome at {}", binary.display()))
 }
+
+pub fn kill_chrome_tree(root_pid: u32) {
+    if root_pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("pkill")
+            .args(["-9", "-P", &root_pid.to_string()])
+            .output();
+        unsafe {
+            libc::kill(root_pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &root_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}

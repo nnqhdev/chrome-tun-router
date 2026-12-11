@@ -645,6 +645,20 @@ pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     result
 }
 
+pub fn terminate_process_tree(root_pid: u32) {
+    if root_pid <= 1 {
+        return;
+    }
+    let pids = collect_descendant_pids(root_pid);
+    for pid in pids.into_iter().rev() {
+        if pid > 1 {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MacOsPidLookup;
 

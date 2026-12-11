@@ -54,6 +54,11 @@ pub async fn connect_tcp_bound(
     sock.set_nonblocking(true)?;
     binder.bind_socket(&sock, addr.is_ipv6())?;
 
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&ka);
+
     // Windows ConnectEx + IP_UNICAST_IF require the socket to be locally bound before connecting.
     #[cfg(windows)]
     {

@@ -22,14 +22,14 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::{
     collect_descendant_pids, detect_physical_network, is_pid_alive, open_tun,
-    MacOsPidLookup as PlatformPidLookup, MacOsSocketBinder as PhysicalSocketBinder,
-    MacOsTunDevice as PlatformTunDevice, RouteGuard,
+    terminate_process_tree, MacOsPidLookup as PlatformPidLookup,
+    MacOsSocketBinder as PhysicalSocketBinder, MacOsTunDevice as PlatformTunDevice, RouteGuard,
 };
 
 #[cfg(target_os = "windows")]
 pub use windows::{
     collect_descendant_pids, detect_physical_network, is_pid_alive, open_tun,
-    RouteGuard, WindowsPidLookup as PlatformPidLookup,
+    terminate_process_tree, RouteGuard, WindowsPidLookup as PlatformPidLookup,
     WindowsSocketBinder as PhysicalSocketBinder, WindowsTunDevice as PlatformTunDevice,
 };
 
